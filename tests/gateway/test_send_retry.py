@@ -272,6 +272,36 @@ class TestSendWithRetryFallback:
         assert "plain text" in adapter._send_calls[1][1].lower()
 
     @pytest.mark.asyncio
+    async def test_non_network_failure_logs_attempted_payload_and_full_error(self, caplog):
+        adapter = _StubAdapter()
+        adapter._send_results = [
+            SendResult(
+                success=False,
+                error="Bad Request: can't parse entities at byte offset 12",
+                raw_response={"ok": False, "description": "entity parse failed"},
+            ),
+            SendResult(success=True, message_id="fallback_ok"),
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await adapter._send_with_retry(
+                "chat1",
+                "**broken markdown**",
+                reply_to="msg123",
+                metadata={"parse_mode": "MarkdownV2"},
+                max_retries=2,
+                base_delay=0,
+            )
+        assert result.success
+        log_text = caplog.text
+        assert "Attempted payload" in log_text
+        assert "chat1" in log_text
+        assert "msg123" in log_text
+        assert "MarkdownV2" in log_text
+        assert "**broken markdown**" in log_text
+        assert "can't parse entities at byte offset 12" in log_text
+        assert "entity parse failed" in log_text
+
+    @pytest.mark.asyncio
     async def test_fallback_failure_logged_but_not_raised(self):
         adapter = _StubAdapter()
         adapter._send_results = [
