@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_WEBHOOK_HOST = "127.0.0.1"
 DEFAULT_WEBHOOK_PORT = 8645
 DEFAULT_WEBHOOK_PATH = "/bluebubbles-webhook"
-MAX_TEXT_LENGTH = 4000
+MAX_TEXT_LENGTH = 800
 
 # Tapback reaction codes (BlueBubbles associatedMessageType values)
 _TAPBACK_ADDED = {
@@ -129,6 +129,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self._private_api_enabled: Optional[bool] = None
         self._helper_connected: bool = False
         self._guid_cache: Dict[str, str] = {}
+        self._reply_chat_cache: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # API helpers
@@ -144,11 +145,31 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         res.raise_for_status()
         return res.json()
 
-    async def _api_post(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _api_post(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         assert self.client is not None
-        res = await self.client.post(self._api_url(path), json=payload)
-        res.raise_for_status()
-        return res.json()
+        try:
+            res = await self.client.post(self._api_url(path), json=payload, timeout=timeout)
+        except Exception as exc:
+            raise RuntimeError(f"POST {path} failed before response: {type(exc).__name__}: {exc}") from exc
+        try:
+            res.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            body = exc.response.text if exc.response is not None else ""
+            raise RuntimeError(
+                f"POST {path} failed with HTTP {exc.response.status_code}: {body}"
+            ) from exc
+        try:
+            return res.json()
+        except Exception as exc:
+            raise RuntimeError(
+                f"POST {path} returned non-JSON response HTTP {res.status_code}: {res.text}"
+            ) from exc
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -335,13 +356,64 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     # Chat GUID resolution
     # ------------------------------------------------------------------
 
-    async def _resolve_chat_guid(self, target: str) -> Optional[str]:
+    def _cache_chat_aliases(self, chat: Dict[str, Any], guid: Optional[str]) -> None:
+        """Cache known address/identifier aliases for a BlueBubbles chat GUID."""
+        if not guid:
+            return
+        identifier = chat.get("chatIdentifier") or chat.get("identifier")
+        if identifier:
+            self._guid_cache[str(identifier).strip()] = guid
+        for part in chat.get("participants", []) or []:
+            address = (part.get("address") or "").strip()
+            if address:
+                self._guid_cache[address] = guid
+
+    async def _find_chat_guid_for_reply(self, reply_to: Optional[str]) -> Optional[str]:
+        """Find the chat GUID that owns an inbound message GUID.
+
+        BlueBubbles webhook events for 1:1 iMessage chats can report the chat
+        as only a phone/email address. Creating a new chat for every reply is
+        slow and can time out, so use the inbound message GUID to identify and
+        cache the existing chat when possible.
+        """
+        reply_to = (reply_to or "").strip()
+        if not reply_to:
+            return None
+        if reply_to in self._reply_chat_cache:
+            return self._reply_chat_cache[reply_to]
+        try:
+            payload = await self._api_post(
+                "/api/v1/chat/query",
+                {"limit": 100, "offset": 0, "with": ["participants", "lastMessage"]},
+                timeout=10.0,
+            )
+            for chat in payload.get("data", []) or []:
+                guid = chat.get("guid") or chat.get("chatGuid")
+                message_guids = {
+                    str(chat.get("lastMessageGuid") or "").strip(),
+                    str(chat.get("last_message_guid") or "").strip(),
+                }
+                last_message = chat.get("lastMessage") or chat.get("last_message") or {}
+                if isinstance(last_message, dict):
+                    message_guids.add(str(last_message.get("guid") or "").strip())
+                    message_guids.add(str(last_message.get("messageGuid") or "").strip())
+                if guid and reply_to in message_guids:
+                    self._reply_chat_cache[reply_to] = guid
+                    self._cache_chat_aliases(chat, guid)
+                    return guid
+        except Exception as exc:
+            logger.debug("[bluebubbles] reply chat lookup failed for %s: %s", reply_to, exc)
+        return None
+
+    async def _resolve_chat_guid(self, target: str, reply_to: Optional[str] = None) -> Optional[str]:
         """Resolve an email/phone to a BlueBubbles chat GUID.
 
         If *target* already contains a semicolon (raw GUID format like
         ``iMessage;-;user@example.com``), it is returned as-is.  Otherwise
         the adapter queries the BlueBubbles chat list and matches on
-        ``chatIdentifier`` or participant address.
+        ``chatIdentifier`` or participant address.  When a reply message GUID
+        is available, prefer using it to bind address-only 1:1 chats to their
+        existing chat GUID and avoid the slow ``/chat/new`` path.
         """
         target = (target or "").strip()
         if not target:
@@ -351,10 +423,15 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             return target
         if target in self._guid_cache:
             return self._guid_cache[target]
+        reply_guid = await self._find_chat_guid_for_reply(reply_to)
+        if reply_guid:
+            self._guid_cache[target] = reply_guid
+            return reply_guid
         try:
             payload = await self._api_post(
                 "/api/v1/chat/query",
                 {"limit": 100, "offset": 0, "with": ["participants"]},
+                timeout=10.0,
             )
             for chat in payload.get("data", []) or []:
                 guid = chat.get("guid") or chat.get("chatGuid")
@@ -362,31 +439,38 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 if identifier == target:
                     if guid:
                         self._guid_cache[target] = guid
+                        self._cache_chat_aliases(chat, guid)
                     return guid
                 for part in chat.get("participants", []) or []:
                     if (part.get("address") or "").strip() == target and guid:
                         self._guid_cache[target] = guid
+                        self._cache_chat_aliases(chat, guid)
                         return guid
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[bluebubbles] chat GUID lookup failed for %s: %s", target, exc)
         return None
 
     async def _create_chat_for_handle(
         self, address: str, message: str
     ) -> SendResult:
         """Create a new chat by sending the first message to *address*."""
+        temp_guid = f"temp-{datetime.utcnow().timestamp()}"
         payload = {
             "addresses": [address],
             "message": message,
-            "tempGuid": f"temp-{datetime.utcnow().timestamp()}",
+            "tempGuid": temp_guid,
         }
         try:
-            res = await self._api_post("/api/v1/chat/new", payload)
+            res = await self._api_post("/api/v1/chat/new", payload, timeout=90.0)
             data = res.get("data") or {}
-            msg_id = data.get("guid") or data.get("messageGuid") or "ok"
+            msg_id = data.get("guid") or data.get("messageGuid") or temp_guid
             return SendResult(success=True, message_id=str(msg_id), raw_response=res)
         except Exception as exc:
-            return SendResult(success=False, error=str(exc))
+            error = f"{type(exc).__name__}: {exc}"
+            retryable = isinstance(getattr(exc, "__cause__", None), httpx.TimeoutException) or isinstance(
+                exc, httpx.TimeoutException
+            )
+            return SendResult(success=False, error=error, retryable=retryable)
 
     # ------------------------------------------------------------------
     # Text sending
@@ -421,7 +505,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 chunks.extend(self.truncate_message(para, max_length=self.MAX_MESSAGE_LENGTH))
         last = SendResult(success=True)
         for chunk in chunks:
-            guid = await self._resolve_chat_guid(chat_id)
+            guid = await self._resolve_chat_guid(chat_id, reply_to=reply_to)
             if not guid:
                 # If the target looks like an address, try creating a new chat
                 if self._private_api_enabled and (
@@ -449,7 +533,14 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                     success=True, message_id=str(msg_id), raw_response=res
                 )
             except Exception as exc:
-                return SendResult(success=False, error=str(exc))
+                logger.error(
+                    "[bluebubbles] send failure to %s with payload=%r: %s",
+                    guid,
+                    payload,
+                    exc,
+                    exc_info=True,
+                )
+                return SendResult(success=False, error=f"{type(exc).__name__}: {exc}")
         return last
 
     # ------------------------------------------------------------------
@@ -896,15 +987,20 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not sender or not (chat_guid or chat_identifier) or not text:
             return web.json_response({"error": "missing message fields"}, status=400)
 
-        session_chat_id = chat_guid or chat_identifier
+        session_chat_id = chat_identifier or chat_guid or sender
         is_group = bool(record.get("isGroup")) or (";+;" in (chat_guid or ""))
+        # For DMs, always prefer the sender (phone/email) as the session ID
+        # to avoid duplication between GUID and identifier.
+        if not is_group and sender:
+            session_chat_id = sender
+
         source = self.build_source(
             chat_id=session_chat_id,
             chat_name=chat_identifier or sender,
             chat_type="group" if is_group else "dm",
             user_id=sender,
             user_name=sender,
-            chat_id_alt=chat_identifier,
+            chat_id_alt=chat_guid,
         )
         event = MessageEvent(
             text=text,

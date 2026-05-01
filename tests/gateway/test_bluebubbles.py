@@ -82,10 +82,10 @@ class TestBlueBubblesHelpers:
         adapter = _make_adapter(monkeypatch)
         sent = []
 
-        async def fake_resolve_chat_guid(chat_id):
+        async def fake_resolve_chat_guid(chat_id, reply_to=None):
             return "iMessage;-;user@example.com"
 
-        async def fake_api_post(path, payload):
+        async def fake_api_post(path, payload, *, timeout=None):
             sent.append(payload["message"])
             return {"data": {"guid": f"msg-{len(sent)}"}}
 

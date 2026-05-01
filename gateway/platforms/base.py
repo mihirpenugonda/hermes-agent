@@ -2046,7 +2046,14 @@ class BasePlatformAdapter(ABC):
         if not error:
             return False
         lowered = error.lower()
-        return "timed out" in lowered or "readtimeout" in lowered or "writetimeout" in lowered
+        if "connecttimeout" in lowered or "connect timeout" in lowered:
+            return False
+        return (
+            "timed out" in lowered
+            or "timeout" in lowered
+            or "readtimeout" in lowered
+            or "writetimeout" in lowered
+        )
 
     async def _send_with_retry(
         self,
@@ -2066,6 +2073,21 @@ class BasePlatformAdapter(ABC):
         know to retry rather than waiting indefinitely.
         """
 
+        def _log_send_failure(stage: str, failed_result: "SendResult", attempted_content: str) -> None:
+            logger.error(
+                "[%s] Send failed during %s. Attempted payload: chat_id=%r reply_to=%r "
+                "metadata=%r content=%r. Error: %r. Raw response: %r. Retryable: %s",
+                self.name,
+                stage,
+                chat_id,
+                reply_to,
+                metadata,
+                attempted_content,
+                failed_result.error,
+                failed_result.raw_response,
+                failed_result.retryable,
+            )
+
         result = await self.send(
             chat_id=chat_id,
             content=content,
@@ -2076,12 +2098,14 @@ class BasePlatformAdapter(ABC):
         if result.success:
             return result
 
+        _log_send_failure("initial send", result, content)
         error_str = result.error or ""
-        is_network = result.retryable or self._is_retryable_error(error_str)
+        is_timeout = self._is_timeout_error(error_str)
+        is_network = (result.retryable or self._is_retryable_error(error_str)) and not is_timeout
 
         # Timeout errors are not safe to retry (message may have been
         # delivered) and not formatting errors — return the failure as-is.
-        if not is_network and self._is_timeout_error(error_str):
+        if is_timeout:
             return result
 
         if is_network:
@@ -2102,7 +2126,10 @@ class BasePlatformAdapter(ABC):
                 if result.success:
                     logger.info("[%s] Send succeeded on retry %d", self.name, attempt)
                     return result
+                _log_send_failure(f"retry {attempt}/{max_retries}", result, content)
                 error_str = result.error or ""
+                if self._is_timeout_error(error_str):
+                    return result
                 if not (result.retryable or self._is_retryable_error(error_str)):
                     break  # error switched to non-transient — fall through to plain-text fallback
             else:
@@ -2113,21 +2140,29 @@ class BasePlatformAdapter(ABC):
                     "Please try again \u2014 your request was processed but the response could not be sent."
                 )
                 try:
-                    await self.send(chat_id=chat_id, content=notice, reply_to=reply_to, metadata=metadata)
+                    notice_result = await self.send(chat_id=chat_id, content=notice, reply_to=reply_to, metadata=metadata)
+                    if not notice_result.success:
+                        _log_send_failure("delivery-failure notice", notice_result, notice)
                 except Exception as notify_err:
-                    logger.debug("[%s] Could not send delivery-failure notice: %s", self.name, notify_err)
+                    logger.debug("[%s] Could not send delivery-failure notice: %s", self.name, notify_err, exc_info=True)
                 return result
 
         # Non-network / post-retry formatting failure: try plain text as fallback
-        logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
+        fallback_content = f"(Response formatting failed, plain text:)\n\n{content[:3500]}"
+        logger.warning(
+            "[%s] Send failed: %s — trying plain-text fallback with content=%r",
+            self.name,
+            error_str,
+            fallback_content,
+        )
         fallback_result = await self.send(
             chat_id=chat_id,
-            content=f"(Response formatting failed, plain text:)\n\n{content[:3500]}",
+            content=fallback_content,
             reply_to=reply_to,
             metadata=metadata,
         )
         if not fallback_result.success:
-            logger.error("[%s] Fallback send also failed: %s", self.name, fallback_result.error)
+            _log_send_failure("plain-text fallback", fallback_result, fallback_content)
         return fallback_result
 
     @staticmethod
